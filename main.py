@@ -117,23 +117,28 @@ if not WEBHOOK_SECRET_TOKEN:
 
 # ضع Block ID الجديد الخاص بإعلانات Interstitial في Render Environment.
 # يمكن استخدام معرّف واحد أو معرّفين للتناوب بينهما.
+# AdsGram Interstitial Ads
 ADSGRAM_INTERSTITIAL_BLOCK_ID_1 = os.getenv(
-    "int-62282", ""
+    "ADSGRAM_INTERSTITIAL_BLOCK_ID_1", "int-62282"
 ).strip()
+
 ADSGRAM_INTERSTITIAL_BLOCK_ID_2 = os.getenv(
     "ADSGRAM_INTERSTITIAL_BLOCK_ID_2", ""
 ).strip()
+
 ADSGRAM_INTERSTITIAL_BLOCK_IDS = [
     block_id for block_id in (
         ADSGRAM_INTERSTITIAL_BLOCK_ID_1,
         ADSGRAM_INTERSTITIAL_BLOCK_ID_2,
     ) if block_id
 ]
-# Rewarded Ads - separate from Interstitial
+
+# AdsGram Rewarded Ads
 ADSGRAM_REWARDED_BLOCK_ID = os.getenv(
-    "reward-62283", ""
+    "ADSGRAM_REWARDED_BLOCK_ID", "62283"
 ).strip()
 
+# Optional Reward Webhook
 ADSGRAM_REWARD_WEBHOOK_SECRET = os.getenv(
     "ADSGRAM_REWARD_WEBHOOK_SECRET", ""
 ).strip()
@@ -230,7 +235,18 @@ def init_sqlite():
                 free_used INTEGER NOT NULL DEFAULT 0
             )
         """)
+        access_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(miniapp_user_access)"
+            ).fetchall()
+        }
 
+        if "subscription_verified" not in access_columns:
+            connection.execute("""
+                ALTER TABLE miniapp_user_access
+                ADD COLUMN subscription_verified INTEGER NOT NULL DEFAULT 0
+            """)
         connection.execute("""
             CREATE TABLE IF NOT EXISTS miniapp_reward_requests (
                 request_id TEXT PRIMARY KEY,
@@ -4043,11 +4059,53 @@ async function showRewarded(requestId){
 
   state.rewardInProgress=true;
 
+  let noFill=false;
+
+  const onBannerNotFound=()=>{
+    noFill=true;
+  };
+
   try{
 
-    const result=await state.rewardController.show();
+    state.rewardController.addEventListener(
+      'onBannerNotFound',
+      onBannerNotFound
+    );
+
+    let result;
+
+    try{
+
+      result=await state.rewardController.show();
+
+    }catch(adError){
+
+      if(noFill){
+
+        await api(
+          '/api/miniapp/reward/client-confirm',
+          {
+            method:'POST',
+            body:JSON.stringify({
+              request_id:requestId,
+              result:'unavailable'
+            })
+          }
+        );
+
+        return true;
+      }
+
+      throw new Error(
+        tr(
+          'لم تكتمل مشاهدة الإعلان. لن يتم إرسال المحتوى.',
+          'The ad was not completed. Content will not be delivered.'
+        )
+      );
+    }
 
     if(!result||result.done!==true){
+
       throw new Error(
         tr(
           'لم تكتمل مشاهدة الإعلان.',
@@ -4056,7 +4114,22 @@ async function showRewarded(requestId){
       );
     }
 
-    // Wait for server-side reward confirmation
+    if(!state.bootstrap?.ads?.reward_webhook_enabled){
+
+      await api(
+        '/api/miniapp/reward/client-confirm',
+        {
+          method:'POST',
+          body:JSON.stringify({
+            request_id:requestId,
+            result:'completed'
+          })
+        }
+      );
+
+      return true;
+    }
+
     for(let attempt=0;attempt<30;attempt++){
 
       const status=await api(
@@ -4064,25 +4137,35 @@ async function showRewarded(requestId){
         encodeURIComponent(requestId)
       );
 
-      if(status.status==='eligible')return true;
+      if(status.status==='eligible'){
+        return true;
+      }
 
       if(
         status.status==='expired'||
         status.status==='cancelled'||
         status.status==='used'
-      )break;
+      ){
+        break;
+      }
 
       await new Promise(resolve=>setTimeout(resolve,1000));
     }
 
     throw new Error(
       tr(
-        'لم يصل تأكيد المكافأة من خادم الإعلانات. حاول مرة أخرى.',
-        'Reward confirmation was not received. Please try again.'
+        'لم يصل تأكيد المكافأة من خادم الإعلانات.',
+        'Reward confirmation was not received.'
       )
     );
 
   }finally{
+
+    state.rewardController.removeEventListener(
+      'onBannerNotFound',
+      onBannerNotFound
+    );
+
     state.rewardInProgress=false;
   }
 }
@@ -4142,12 +4225,10 @@ async function deliver(number){
       }
     );
 
-    if(d.requires_reward){
-
       const accepted=confirm(
         tr(
-          'لقد استخدمت طلبك المجاني الأول. شاهد إعلاناً كاملاً للحصول على هذا المحتوى؟',
-          'Your first free request has been used. Watch a complete ad to get this content?'
+          'شاهد إعلاناً كاملاً للحصول على هذا المحتوى.',
+          'Watch a complete ad to get this content.'
         )
       );
 
@@ -4246,22 +4327,77 @@ def miniapp_authenticated_user():
 
 def miniapp_access_result(user_id):
     record = user_record(user_id)
+
     if record.get("blocked"):
-        return {"ok": False, "blocked": True, "message": "هذا الحساب محظور من استخدام البوت."}
+        return {
+            "ok": False,
+            "blocked": True,
+            "message": "هذا الحساب محظور من استخدام البوت."
+        }
+
     if settings().get("require_subscription", True) and not is_admin(user_id):
-        missing = run_bot_coroutine(missing_channels(user_id), timeout=25)
+
+        with DB_LOCK:
+            connection = db_connect()
+
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO miniapp_user_access
+                (user_id, free_used)
+                VALUES (?, 0)
+                """,
+                (user_id,)
+            )
+
+            access_row = connection.execute(
+                """
+                SELECT subscription_verified
+                FROM miniapp_user_access
+                WHERE user_id=?
+                """,
+                (user_id,)
+            ).fetchone()
+
+            connection.close()
+
+        if access_row and access_row["subscription_verified"]:
+            return {"ok": True}
+
+        missing = run_bot_coroutine(
+            missing_channels(user_id),
+            timeout=25
+        )
+
         if missing:
             return {
                 "ok": False,
                 "needs_subscription": True,
                 "message": "اشترك في القنوات المطلوبة أولاً.",
                 "channels": [
-                    {"url": c.get("url", ""), "name": c.get("name", "قناة الاشتراك")}
+                    {
+                        "url": c.get("url", ""),
+                        "name": c.get("name", "قناة الاشتراك")
+                    }
                     for c in missing
                 ]
             }
-    return {"ok": True}
 
+        with DB_LOCK:
+            connection = db_connect()
+
+            connection.execute(
+                """
+                UPDATE miniapp_user_access
+                SET subscription_verified=1
+                WHERE user_id=?
+                """,
+                (user_id,)
+            )
+
+            connection.commit()
+            connection.close()
+
+    return {"ok": True}
 
 def miniapp_poster_url(file_id, user_id):
     if not file_id:
@@ -4393,6 +4529,7 @@ def miniapp_bootstrap():
             "enabled": bool(settings().get("ads_enabled", ADS_ENABLED_DEFAULT)),
             "interstitial_block_ids": ADSGRAM_INTERSTITIAL_BLOCK_IDS,
             "rewarded_block_id": ADSGRAM_REWARDED_BLOCK_ID,
+            "reward_webhook_enabled": bool(ADSGRAM_REWARD_WEBHOOK_SECRET),
             "interstitial_interval": MINI_APP_INTERSTITIAL_INTERVAL,
         }
     })
@@ -4640,10 +4777,7 @@ def miniapp_deliver():
 
             else:
 
-                if (
-                    not ADSGRAM_REWARDED_BLOCK_ID
-                    or not ADSGRAM_REWARD_WEBHOOK_SECRET
-                ):
+                if not ADSGRAM_REWARDED_BLOCK_ID:
 
                     connection.rollback()
                     connection.close()
@@ -4858,7 +4992,90 @@ def adsgram_reward_callback():
         "reward_confirmed": bool(row)
     })
 
+@app.post("/api/miniapp/reward/client-confirm")
+def miniapp_reward_client_confirm():
 
+    tg_user = miniapp_authenticated_user()
+
+    if not tg_user:
+        return jsonify({
+            "error": "invalid_telegram_init_data"
+        }), 401
+
+    user_id = int(tg_user["id"])
+
+    data = request.get_json(silent=True) or {}
+
+    request_id = str(data.get("request_id", "")).strip()
+    result = str(data.get("result", "")).strip()
+
+    if not request_id:
+        return jsonify({
+            "error": "missing_request_id"
+        }), 400
+
+    if result not in ("completed", "unavailable"):
+        return jsonify({
+            "error": "invalid_reward_result"
+        }), 400
+
+    if (
+        result == "completed"
+        and ADSGRAM_REWARD_WEBHOOK_SECRET
+    ):
+        return jsonify({
+            "error": "server_confirmation_required"
+        }), 403
+
+    now = time.time()
+
+    with DB_LOCK:
+
+        connection = db_connect()
+        connection.execute("BEGIN IMMEDIATE")
+
+        row = connection.execute(
+            """
+            SELECT status, expires_at
+            FROM miniapp_reward_requests
+            WHERE request_id=? AND user_id=?
+            """,
+            (request_id, user_id)
+        ).fetchone()
+
+        if (
+            not row
+            or row["status"] != "pending"
+            or row["expires_at"] < now
+        ):
+
+            connection.rollback()
+            connection.close()
+
+            return jsonify({
+                "error": "reward_request_invalid",
+                "message": "طلب الإعلان غير صالح أو انتهت صلاحيته."
+            }), 403
+
+        connection.execute(
+            """
+            UPDATE miniapp_reward_requests
+            SET status='eligible', verified_at=?
+            WHERE request_id=?
+            AND user_id=?
+            AND status='pending'
+            """,
+            (now, request_id, user_id)
+        )
+
+        connection.commit()
+        connection.close()
+
+    return jsonify({
+        "ok": True,
+        "status": "eligible",
+        "result": result
+    })
 @app.get("/api/miniapp/reward/status")
 def miniapp_reward_status():
 

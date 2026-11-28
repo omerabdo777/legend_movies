@@ -59,7 +59,6 @@ from aiogram.types import (
     MenuButtonWebApp,
 )
 
-threading.Thread(target=run_web, daemon=True).start()
 # ==========================================================
 # 2) CONFIGURATION
 # ==========================================================

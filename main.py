@@ -58,10 +58,6 @@ from aiogram.types import (
     WebAppInfo,
     MenuButtonWebApp,
 )
-# Keep Render Alive
-def run_web():
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
 
 threading.Thread(target=run_web, daemon=True).start()
 # ==========================================================
@@ -153,7 +149,7 @@ ADS_ENABLED_DEFAULT = True
 # 4) STORAGE
 # ==========================================================
 
-DATA_DIR = "data"
+DATA_DIR = "/var/data"
 BACKUP_DIR = os.path.join(DATA_DIR, "backups")
 SQLITE_PATH = os.path.join(DATA_DIR, "legend.sqlite3")
 

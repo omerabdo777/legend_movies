@@ -68,7 +68,7 @@ BOT_USERNAME = "@Movies_Films_Zone_Bot"
 
 ADMIN_ID = 7432609021
 
-BOT_TOKEN = os.getenv("8884956189:AAEMB_8W2KGeGZm2nCzFIs8hPkS8y2YNYqk", "")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 
 SUBSCRIPTION_CHANNELS = [
     {

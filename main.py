@@ -92,7 +92,7 @@ STORAGE_CHANNEL_NAME = "تخزين مسلسلات"
 STORAGE_CHANNEL_URL = "https://t.me/+_ETOgizzmmBkMWRk"
 
 # يجب وضع ID قناة التخزين في Render باسم STORAGE_CHANNEL_ID
-_storage_id = os.getenv("STORAGE_CHANNEL_ID", "").strip()
+_storage_id = os.getenv("-1006032545154", "").strip()
 
 try:
     STORAGE_CHANNEL_ID = int(_storage_id) if _storage_id else None

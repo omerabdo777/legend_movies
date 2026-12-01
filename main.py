@@ -66,7 +66,7 @@ from aiogram.types import (
 # ==========================================================
 
 # اسم البوت لم يتغير بناءً على طلبك
-BOT_NAME = "Movies Films Zone"
+BOT_NAME = "Legend HD"
 BOT_USERNAME = "@Movies_Films_Zone_Bot"
 
 ADMIN_ID = 7432609021
@@ -148,7 +148,8 @@ ADSGRAM_REWARDED_BLOCK_ID = os.getenv(
     "ADSGRAM_REWARDED_BLOCK_ID", "62283"
 ).strip()
 
-# Optional Reward Webhook
+# Required for rewarded access: configure the AdsGram Reward URL as
+# {RENDER_URL}/adsgram/reward?key=<same-secret>&userid=[userId]
 ADSGRAM_REWARD_WEBHOOK_SECRET = os.getenv(
     "ADSGRAM_REWARD_WEBHOOK_SECRET", ""
 ).strip()
@@ -374,6 +375,167 @@ def migrate_legacy_sqlite():
 
 
 migrate_legacy_sqlite()
+
+
+# ==========================================================
+# 6A) APPLICATION DATA STORE (SUPABASE JSONB)
+# ==========================================================
+
+STORE_LOCK = threading.RLock()
+FILES = ("movies", "series", "categories", "users", "state")
+
+DEFAULT_CATEGORIES = [
+    {"id": "action", "name": {"ar": "أكشن", "en": "Action"}},
+    {"id": "adventure", "name": {"ar": "مغامرة", "en": "Adventure"}},
+    {"id": "comedy", "name": {"ar": "كوميدي", "en": "Comedy"}},
+    {"id": "drama", "name": {"ar": "دراما", "en": "Drama"}},
+    {"id": "horror", "name": {"ar": "رعب", "en": "Horror"}},
+    {"id": "sci-fi", "name": {"ar": "خيال علمي", "en": "Sci-Fi"}},
+    {"id": "thriller", "name": {"ar": "إثارة", "en": "Thriller"}},
+    {"id": "animation", "name": {"ar": "أنيميشن", "en": "Animation"}},
+    {"id": "romance", "name": {"ar": "رومانسي", "en": "Romance"}},
+]
+
+MOVIES = {}
+SERIES = {}
+CATEGORIES = copy.deepcopy(DEFAULT_CATEGORIES)
+USERS = {}
+STATE = {
+    "search_wait": {},
+    "episode_targets": {},
+    "settings": {
+        "ads_enabled": ADS_ENABLED_DEFAULT,
+        "require_subscription": REQUIRE_SUBSCRIPTION,
+    },
+}
+
+
+def _jsonb_value(value, default):
+    if value is None:
+        return copy.deepcopy(default)
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except (TypeError, ValueError):
+            return copy.deepcopy(default)
+    return value
+
+
+def load_app_store():
+    global MOVIES, SERIES, CATEGORIES, USERS, STATE
+
+    connection = db_connect()
+    try:
+        rows = connection.execute(
+            "SELECT key, value FROM app_store"
+        ).fetchall()
+        stored = {row["key"]: row["value"] for row in rows}
+    finally:
+        connection.close()
+
+    MOVIES = _jsonb_value(stored.get("movies"), {})
+    SERIES = _jsonb_value(stored.get("series"), {})
+    CATEGORIES = _jsonb_value(stored.get("categories"), DEFAULT_CATEGORIES)
+    USERS = _jsonb_value(stored.get("users"), {})
+    STATE = _jsonb_value(stored.get("state"), STATE)
+
+    if not isinstance(MOVIES, dict):
+        MOVIES = {}
+    if not isinstance(SERIES, dict):
+        SERIES = {}
+    if not isinstance(CATEGORIES, list):
+        CATEGORIES = copy.deepcopy(DEFAULT_CATEGORIES)
+    if not isinstance(USERS, dict):
+        USERS = {}
+    if not isinstance(STATE, dict):
+        STATE = {}
+
+    # Normalize Telegram IDs and guarantee required persistent state containers.
+    USERS = {str(key): value for key, value in USERS.items() if isinstance(value, dict)}
+    STATE.setdefault("search_wait", {})
+    STATE.setdefault("episode_targets", {})
+    STATE.setdefault("settings", {})
+    STATE["settings"].setdefault("ads_enabled", ADS_ENABLED_DEFAULT)
+    STATE["settings"].setdefault("require_subscription", REQUIRE_SUBSCRIPTION)
+
+
+def save(name):
+    allowed = {
+        "movies": MOVIES,
+        "series": SERIES,
+        "categories": CATEGORIES,
+        "users": USERS,
+        "state": STATE,
+    }
+    if name not in allowed:
+        raise ValueError(f"Unsupported application store key: {name}")
+
+    encoded = json.dumps(
+        allowed[name],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    with DB_LOCK:
+        connection = db_connect()
+        try:
+            connection.execute(
+                """
+                INSERT INTO app_store(key, value, updated_at)
+                VALUES (?, ?::jsonb, NOW())
+                ON CONFLICT(key) DO UPDATE SET
+                    value=EXCLUDED.value,
+                    updated_at=NOW()
+                """,
+                (name, encoded),
+            )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+
+def user_record(user_id):
+    key = str(int(user_id))
+    record = USERS.get(key)
+    if not isinstance(record, dict):
+        record = {
+            "language": DEFAULT_LANGUAGE,
+            "language_selected": False,
+            "blocked": False,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        USERS[key] = record
+        save("users")
+    else:
+        record.setdefault("language", DEFAULT_LANGUAGE)
+        record.setdefault("language_selected", False)
+        record.setdefault("blocked", False)
+    return record
+
+
+def settings():
+    current = STATE.setdefault("settings", {})
+    current.setdefault("ads_enabled", ADS_ENABLED_DEFAULT)
+    current.setdefault("require_subscription", REQUIRE_SUBSCRIPTION)
+    return current
+
+
+def category_name(category_id, lang="ar"):
+    category = next(
+        (item for item in CATEGORIES if item.get("id") == category_id),
+        None,
+    )
+    if not category:
+        return str(category_id or "")
+    names = category.get("name", {})
+    if isinstance(names, dict):
+        return str(names.get(lang) or names.get("ar") or category_id)
+    return str(names or category_id)
+
+
+load_app_store()
 
 
 # ==========================================================
@@ -670,526 +832,19 @@ def tr(lang, key, **kwargs):
     )
 
     return value.format(**kwargs)
-# =============================================================================
-# 9) ADMIN ADD FLOW — movies/parts and series/seasons/episodes
-# =============================================================================
-
-def admin_kind_keyboard(lang):
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text=tr(lang,"movie"),callback_data="addkind:movie"),
-            InlineKeyboardButton(text=tr(lang,"series_type"),callback_data="addkind:series")
-        ],
-        [InlineKeyboardButton(text=tr(lang,"cancel"),callback_data="addcancel")]
-    ])
-
-
-@router.message(Command("add"))
-@admin_only
-async def add_command(message: Message, state: FSMContext):
-    await state.clear()
-    await state.set_state(AddFlow.kind)
-    await message.answer(
-        tr("ar","add_type"),
-        reply_markup=admin_kind_keyboard("ar")
-    )
-
-
-@router.callback_query(F.data.startswith("addkind:"))
-async def add_kind(call: CallbackQuery, state: FSMContext):
-    if call.from_user.id != ADMIN_ID:
-        await call.answer("Admin only",show_alert=True)
-        return
-
-    kind=call.data.split(":")[1]
-
-    await state.clear()
-    await state.update_data(
-        kind=kind,
-        aliases=[],
-        poster=None,
-        story=""
-    )
-
-    await state.set_state(AddFlow.title)
-    await call.message.answer(tr("ar","title"))
-    await call.answer()
-
-
-@router.message(AddFlow.title)
-async def add_title(message: Message,state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        return
-
-    title=(message.text or "").strip()
-
-    if not title or len(title)>MAX_TITLE_LENGTH:
-        await message.answer("اسم غير صالح أو طويل جداً.")
-        return
-
-    await state.update_data(title=title)
-    await state.set_state(AddFlow.category)
-
-    await message.answer(
-        tr("ar","category"),
-        reply_markup=categories_keyboard("ar","addcat")
-    )
-
-
-@router.callback_query(F.data.startswith("addcat:"))
-async def add_category_choice(call: CallbackQuery,state: FSMContext):
-    if call.from_user.id != ADMIN_ID:
-        await call.answer()
-        return
-
-    cat=call.data.split(":",1)[1]
-    data=await state.get_data()
-
-    await state.update_data(category=cat)
-
-    if data.get("kind")=="series":
-        await state.set_state(AddFlow.number)
-        await call.message.answer("أدخل رقم الموسم:")
-    else:
-        await state.set_state(AddFlow.video)
-        await call.message.answer(tr("ar","video"))
-
-    await call.answer()
-
-
-@router.message(AddFlow.video)
-async def add_video(message: Message,state: FSMContext):
-    if not message.from_user or message.from_user.id != ADMIN_ID:
-        return
-
-    file_id,file_type,meta=get_video_id(message)
-
-    if not file_id:
-        await message.answer(
-            "لم أتعرف على فيديو. أعد توجيه الفيديو كفيديو أو مستند video/*."
-        )
-        return
-
-    origin=message.forward_origin
-
-    if origin and getattr(origin,"chat",None):
-        origin_id=origin.chat.id
-
-        if STORAGE_CHANNEL_ID and origin_id!=STORAGE_CHANNEL_ID:
-            await message.answer(tr("ar","storage_origin"))
-            return
-
-    elif STORAGE_CHANNEL_ID:
-        await message.answer(tr("ar","storage_origin"))
-        return
-
-    await state.update_data(
-        file_id=file_id,
-        file_type=file_type,
-        file_meta=meta
-    )
-
-    await state.set_state(AddFlow.number)
-    await message.answer(tr("ar","part"))
-
-
-@router.message(AddFlow.number)
-async def add_movie_number(message: Message,state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        return
-
-    try:
-        number=int((message.text or "").strip())
-        assert number>0
-    except Exception:
-        await message.answer(tr("ar","bad_number"))
-        return
-
-    data=await state.get_data()
-
-    # =========================
-    # SERIES
-    # =========================
-    if data.get("kind")=="series":
-
-        title=data["title"]
-        category=data["category"]
-
-        with STORE_LOCK:
-            existing=next(
-                (
-                    (iid,it)
-                    for iid,it in SERIES.items()
-                    if normalize(it.get("title",""))==normalize(title)
-                ),
-                None
-            )
-
-            if existing:
-                iid,item=existing
-                item["category"]=category
-            else:
-                iid=uuid.uuid4().hex[:12]
-
-                item={
-                    "id":iid,
-                    "title":title,
-                    "category":category,
-                    "poster":None,
-                    "story":"",
-                    "aliases":[],
-                    "created_at":datetime.now(timezone.utc).isoformat(),
-                    "seasons":[]
-                }
-
-                SERIES[iid]=item
-
-            season=next(
-                (
-                    s for s in item["seasons"]
-                    if int(s["number"])==number
-                ),
-                None
-            )
-
-            if not season:
-                season={
-                    "number":number,
-                    "episodes":[]
-                }
-                item["seasons"].append(season)
-
-            item["seasons"].sort(
-                key=lambda s:int(s["number"])
-            )
-
-            save("series")
-
-        await state.update_data(
-            series_id=iid,
-            season_number=number
-        )
-
-        await state.set_state(AddFlow.aliases)
-
-        await message.answer(
-            "أرسل الأسماء البديلة للمسلسل، وافصل بينها بعلامة |.\n"
-            "إذا لم توجد أسماء بديلة أرسل: تخطي"
-        )
-        return
-
-    # =========================
-    # MOVIE
-    # =========================
-    await state.update_data(number=number)
-    await state.set_state(AddFlow.poster)
-    await message.answer(tr("ar","poster"))
-
-
-@router.message(AddFlow.poster)
-async def add_poster(message: Message,state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        return
-
-    poster=message.photo[-1].file_id if message.photo else None
-
-    if not poster and (message.text or "").strip().lower() not in ("تخطي","skip"):
-        await message.answer(tr("ar","poster"))
-        return
-
-    await state.update_data(poster=poster)
-    await state.set_state(AddFlow.story)
-    await message.answer(tr("ar","story"))
-
-
-@router.message(AddFlow.story)
-async def add_story(message: Message,state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        return
-
-    story=(message.text or "").strip()
-
-    if story.lower() in ("تخطي","skip"):
-        story=""
-
-    if len(story)>MAX_STORY_LENGTH:
-        await message.answer("القصة طويلة جداً.")
-        return
-
-    await state.update_data(story=story)
-    await state.set_state(AddFlow.aliases)
-    await message.answer(tr("ar","aliases"))
-
-
-@router.message(AddFlow.aliases)
-async def add_aliases(message: Message,state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        return
-
-    raw=(message.text or "").strip()
-
-    aliases=[] if raw.lower() in ("تخطي","skip") else [
-        x.strip() for x in raw.split("|") if x.strip()
-    ]
-
-    if len(aliases)>MAX_ALIAS_COUNT:
-        await message.answer("عدد الأسماء البديلة كبير جداً.")
-        return
-
-    data=await state.get_data()
-
-    # =========================
-    # SERIES: SAVE ALIASES AND START EPISODES
-    # =========================
-    if data.get("kind")=="series":
-
-        iid=data["series_id"]
-
-        with STORE_LOCK:
-            item=SERIES.get(iid)
-
-            if not item:
-                await message.answer("لم يتم العثور على المسلسل.")
-                await state.clear()
-                return
-
-            item["aliases"]=aliases
-            save("series")
-
-        STATE.setdefault("episode_targets",{})[str(ADMIN_ID)]={
-            "series_id":iid,
-            "season":data["season_number"]
-        }
-        save("state")
-
-        await state.clear()
-
-        await message.answer(
-            f"تم تجهيز مسلسل {data['title']} — الموسم {data['season_number']}.\n"
-            "أرسل الحلقات بالترتيب، وسيتم حفظها وترقيمها تلقائياً.\n"
-            "عند الانتهاء أرسل /done_episodes"
-        )
-        return
-
-    # =========================
-    # MOVIE: ORIGINAL REVIEW FLOW
-    # =========================
-    await state.update_data(aliases=aliases)
-
-    lang="ar"
-
-    kb=InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text=tr(lang,"confirm"),callback_data="addconfirm"),
-            InlineKeyboardButton(text=tr(lang,"cancel"),callback_data="addcancel")
-        ]
-    ])
-
-    await state.set_state(AddFlow.review)
-
-    await message.answer(
-        tr(
-            lang,
-            "review",
-            title=html.escape(data["title"]),
-            kind=tr(lang,"movie"),
-            category=html.escape(category_name(data["category"],lang)),
-            number=data.get("number",1),
-            aliases=html.escape(", ".join(aliases) or "-")
-        ),
-        reply_markup=kb
-    )
-
-
-@router.callback_query(F.data=="addconfirm")
-async def add_confirm(call: CallbackQuery,state: FSMContext):
-    if call.from_user.id != ADMIN_ID:
-        await call.answer("Admin only",show_alert=True)
-        return
-
-    data=await state.get_data()
-
-    if not data.get("file_id") or not data.get("title"):
-        await call.answer("Missing data",show_alert=True)
-        return
-
-    title=data["title"]
-    category=data["category"]
-
-    with STORE_LOCK:
-        existing=next(
-            (
-                (iid,it)
-                for iid,it in MOVIES.items()
-                if normalize(it.get("title",""))==normalize(title)
-            ),
-            None
-        )
-
-        if existing:
-            iid,item=existing
-        else:
-            iid=uuid.uuid4().hex[:12]
-
-            item={
-                "id":iid,
-                "title":title,
-                "category":category,
-                "poster":data.get("poster"),
-                "story":data.get("story",""),
-                "aliases":data.get("aliases",[]),
-                "created_at":datetime.now(timezone.utc).isoformat(),
-                "parts":[]
-            }
-
-            MOVIES[iid]=item
-
-        number=int(data.get("number",1))
-
-        if any(int(p.get("number",0))==number for p in item["parts"]):
-            await call.answer(tr("ar","duplicate"),show_alert=True)
-            return
-
-        item["parts"].append({
-            "number":number,
-            "file_id":data["file_id"],
-            "file_type":data["file_type"],
-            "meta":data.get("file_meta",{})
-        })
-
-        item["parts"].sort(key=lambda p:int(p["number"]))
-
-        save("movies")
-
-    await state.clear()
-    await call.message.answer(tr("ar","saved"))
-    await call.answer()
-
-
-@router.callback_query(F.data=="addcancel")
-async def add_cancel(call: CallbackQuery,state: FSMContext):
-    if call.from_user.id==ADMIN_ID:
-        await state.clear()
-        await call.message.answer(tr("ar","cancelled"))
-
-    await call.answer()
-
-
-# =========================
-# BULK EPISODE INGESTION
-# =========================
-
-@router.message(Command("episode"))
-@admin_only
-async def episode_command(message: Message):
-    parts=(message.text or "").split(maxsplit=2)
-
-    if len(parts)<3:
-        await message.answer("الاستخدام: /episode اسم_المسلسل رقم_الموسم")
-        return
-
-    title=parts[1].replace("_"," ")
-
-    try:
-        sn=int(parts[2])
-        assert sn>0
-    except Exception:
-        await message.answer(tr("ar","bad_number"))
-        return
-
-    found=next(
-        (
-            (iid,it)
-            for iid,it in SERIES.items()
-            if normalize(it["title"])==normalize(title)
-        ),
-        None
-    )
-
-    if not found:
-        await message.answer(tr("ar","not_found"))
-        return
-
-    iid,item=found
-
-    season=next(
-        (s for s in item["seasons"] if int(s["number"])==sn),
-        None
-    )
-
-    if not season:
-        season={"number":sn,"episodes":[]}
-        item["seasons"].append(season)
-        save("series")
-
-    STATE.setdefault("episode_targets",{})[str(ADMIN_ID)]={
-        "series_id":iid,
-        "season":sn
-    }
-    save("state")
-
-    await message.answer(
-        "أرسل حلقات الموسم واحدة تلو الأخرى.\n"
-        "استخدم /done_episodes عند الانتهاء."
-    )
-
-
-@router.message(Command("done_episodes"))
-@admin_only
-async def done_episodes(message: Message):
-    STATE.get("episode_targets",{}).pop(str(ADMIN_ID),None)
-    save("state")
-    await message.answer("تم إنهاء إضافة الحلقات.")
-
-
-@router.message(F.video | F.document)
-async def receive_episode_or_unmatched_video(message: Message):
-    if not message.from_user or message.from_user.id!=ADMIN_ID:
-        return
-
-    target=STATE.get("episode_targets",{}).get(str(ADMIN_ID))
-
-    if not target:
-        return
-
-    file_id,file_type,meta=get_video_id(message)
-
-    if not file_id:
-        await message.answer("الملف ليس فيديو.")
-        return
-
-    item=SERIES.get(target["series_id"])
-
-    if not item:
-        return
-
-    season=next(
-        (
-            s for s in item["seasons"]
-            if int(s["number"])==int(target["season"])
-        ),
-        None
-    )
-
-    if not season:
-        await message.answer("لم يتم العثور على الموسم.")
-        return
-
-    epnum=max(
-        [int(e["number"]) for e in season["episodes"]],
-        default=0
-    )+1
-
-    season["episodes"].append({
-        "number":epnum,
-        "file_id":file_id,
-        "file_type":file_type,
-        "meta":meta
-    })
-
-    save("series")
-
-    await message.answer(f"تمت إضافة الحلقة {epnum}.")
+class AddFlow(StatesGroup):
+    kind = State()
+    title = State()
+    category = State()
+    season = State()
+    number = State()
+    quality = State()
+    language = State()
+    video = State()
+    poster = State()
+    story = State()
+    aliases = State()
+    review = State()
 
 
 # =============================================================================
@@ -1315,7 +970,7 @@ def get_movie_parts(movie):
         return parts
 
     return {
-        str(index + 1): part
+        str(part.get("number", index + 1) if isinstance(part, dict) else index + 1): part
         for index, part in enumerate(parts)
     }
 
@@ -1325,7 +980,7 @@ def get_series_seasons(series):
 
     if isinstance(seasons, list):
         return {
-            str(index + 1): season
+            str(season.get("number", index + 1) if isinstance(season, dict) else index + 1): season
             for index, season in enumerate(seasons)
         }
 
@@ -1339,7 +994,7 @@ def get_season_episodes(season):
         return episodes
 
     return {
-        str(index + 1): episode
+        str(episode.get("number", index + 1) if isinstance(episode, dict) else index + 1): episode
         for index, episode in enumerate(episodes)
     }
 
@@ -1400,19 +1055,563 @@ router = Router()
 dp.include_router(router)
 
 
-class AddFlow(StatesGroup):
-    kind = State()
-    title = State()
-    category = State()
-    season = State()
-    number = State()
-    quality = State()
-    language = State()
-    video = State()
-    poster = State()
-    story = State()
-    aliases = State()
-    review = State()
+# =============================================================================
+# 9) ADMIN ADD FLOW — movies/parts and series/seasons/episodes
+# =============================================================================
+
+@router.message(Command("add"))
+async def add_command(message: Message, state: FSMContext):
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        await message.answer(tr("ar", "admin_only"))
+        return
+    await state.clear()
+    await state.set_state(AddFlow.kind)
+    await message.answer(
+        tr("ar","add_type"),
+        reply_markup=admin_kind_keyboard("ar")
+    )
+
+
+@router.callback_query(F.data.startswith("addkind:"))
+async def add_kind(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Admin only",show_alert=True)
+        return
+
+    kind = call.data.split(":", 1)[1]
+    if kind not in ("movie", "series"):
+        await call.answer("نوع المحتوى غير صالح.", show_alert=True)
+        return
+
+    await state.clear()
+    await state.update_data(
+        kind=kind,
+        aliases=[],
+        poster=None,
+        story=""
+    )
+
+    await state.set_state(AddFlow.title)
+    await call.message.answer(tr("ar","title"))
+    await call.answer()
+
+
+@router.message(AddFlow.title)
+async def add_title(message: Message,state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    title=(message.text or "").strip()
+
+    if not title or len(title)>MAX_TITLE_LENGTH:
+        await message.answer("اسم غير صالح أو طويل جداً.")
+        return
+
+    await state.update_data(title=title)
+    await state.set_state(AddFlow.category)
+
+    await message.answer(
+        tr("ar","category"),
+        reply_markup=categories_keyboard("ar","addcat")
+    )
+
+
+@router.callback_query(F.data.startswith("addcat:"))
+async def add_category_choice(call: CallbackQuery,state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+
+    cat = call.data.split(":", 1)[1]
+    if not any(category.get("id") == cat for category in CATEGORIES):
+        await call.answer("التصنيف غير صالح.", show_alert=True)
+        return
+    data = await state.get_data()
+    if data.get("kind") not in ("movie", "series"):
+        await call.answer("انتهت جلسة الإضافة. استخدم /add مجدداً.", show_alert=True)
+        return
+
+    await state.update_data(category=cat)
+
+    if data.get("kind")=="series":
+        await state.set_state(AddFlow.number)
+        await call.message.answer("أدخل رقم الموسم:")
+    else:
+        await state.set_state(AddFlow.video)
+        await call.message.answer(tr("ar","video"))
+
+    await call.answer()
+
+
+@router.message(AddFlow.video)
+async def add_video(message: Message,state: FSMContext):
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+
+    file_id,file_type,meta=get_video_id(message)
+
+    if not file_id:
+        await message.answer(
+            "لم أتعرف على فيديو. أعد توجيه الفيديو كفيديو أو مستند video/*."
+        )
+        return
+
+    origin=message.forward_origin
+
+    if origin and getattr(origin,"chat",None):
+        origin_id=origin.chat.id
+
+        if STORAGE_CHANNEL_ID and origin_id!=STORAGE_CHANNEL_ID:
+            await message.answer(tr("ar","storage_origin"))
+            return
+
+    elif STORAGE_CHANNEL_ID:
+        await message.answer(tr("ar","storage_origin"))
+        return
+
+    await state.update_data(
+        file_id=file_id,
+        file_type=file_type,
+        file_meta=meta
+    )
+
+    await state.set_state(AddFlow.number)
+    await message.answer(tr("ar","part"))
+
+
+@router.message(AddFlow.number)
+async def add_movie_number(message: Message,state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    try:
+        number=int((message.text or "").strip())
+        assert number>0
+    except Exception:
+        await message.answer(tr("ar","bad_number"))
+        return
+
+    data=await state.get_data()
+
+    # =========================
+    # SERIES
+    # =========================
+    if data.get("kind")=="series":
+
+        title=data["title"]
+        category=data["category"]
+
+        with STORE_LOCK:
+            existing=next(
+                (
+                    (iid,it)
+                    for iid,it in SERIES.items()
+                    if normalize(it.get("title",""))==normalize(title)
+                ),
+                None
+            )
+
+            if existing:
+                iid,item=existing
+                item["category"]=category
+            else:
+                iid=uuid.uuid4().hex[:12]
+
+                item={
+                    "id":iid,
+                    "title":title,
+                    "category":category,
+                    "poster":None,
+                    "story":"",
+                    "aliases":[],
+                    "created_at":datetime.now(timezone.utc).isoformat(),
+                    "seasons":{}
+                }
+
+                SERIES[iid]=item
+
+            seasons = get_series_seasons(item)
+            season_key = str(number)
+            season = seasons.get(season_key)
+
+            if not season:
+                season = {
+                    "number": number,
+                    "episodes": {}
+                }
+                seasons[season_key] = season
+
+            item["seasons"] = seasons
+
+            save("series")
+
+        await state.update_data(
+            series_id=iid,
+            season_number=number
+        )
+
+        await state.set_state(AddFlow.aliases)
+
+        await message.answer(
+            "أرسل الأسماء البديلة للمسلسل، وافصل بينها بعلامة |.\n"
+            "إذا لم توجد أسماء بديلة أرسل: تخطي"
+        )
+        return
+
+    # =========================
+    # MOVIE
+    # =========================
+    await state.update_data(number=number)
+    await state.set_state(AddFlow.poster)
+    await message.answer(tr("ar","poster"))
+
+
+@router.message(AddFlow.poster)
+async def add_poster(message: Message,state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    poster=message.photo[-1].file_id if message.photo else None
+
+    if not poster and (message.text or "").strip().lower() not in ("تخطي","skip"):
+        await message.answer(tr("ar","poster"))
+        return
+
+    await state.update_data(poster=poster)
+    await state.set_state(AddFlow.story)
+    await message.answer(tr("ar","story"))
+
+
+@router.message(AddFlow.story)
+async def add_story(message: Message,state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    story=(message.text or "").strip()
+
+    if story.lower() in ("تخطي","skip"):
+        story=""
+
+    if len(story)>MAX_STORY_LENGTH:
+        await message.answer("القصة طويلة جداً.")
+        return
+
+    await state.update_data(story=story)
+    await state.set_state(AddFlow.aliases)
+    await message.answer(tr("ar","aliases"))
+
+
+@router.message(AddFlow.aliases)
+async def add_aliases(message: Message,state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    raw=(message.text or "").strip()
+
+    aliases=[] if raw.lower() in ("تخطي","skip") else [
+        x.strip() for x in raw.split("|") if x.strip()
+    ]
+
+    if len(aliases)>MAX_ALIAS_COUNT:
+        await message.answer("عدد الأسماء البديلة كبير جداً.")
+        return
+
+    data=await state.get_data()
+
+    # =========================
+    # SERIES: SAVE ALIASES AND START EPISODES
+    # =========================
+    if data.get("kind")=="series":
+
+        iid=data["series_id"]
+
+        with STORE_LOCK:
+            item=SERIES.get(iid)
+
+            if not item:
+                await message.answer("لم يتم العثور على المسلسل.")
+                await state.clear()
+                return
+
+            existing_aliases = item.get("aliases", [])
+            if not isinstance(existing_aliases, list):
+                existing_aliases = []
+            merged_aliases = existing_aliases + aliases
+            seen_aliases = set()
+            item["aliases"] = []
+            for alias in merged_aliases:
+                normalized_alias = normalize(alias)
+                if alias and normalized_alias not in seen_aliases:
+                    seen_aliases.add(normalized_alias)
+                    item["aliases"].append(alias)
+            save("series")
+
+        STATE.setdefault("episode_targets",{})[str(ADMIN_ID)]={
+            "series_id":iid,
+            "season":data["season_number"]
+        }
+        save("state")
+
+        await state.clear()
+
+        await message.answer(
+            f"تم تجهيز مسلسل {data['title']} — الموسم {data['season_number']}.\n"
+            "أرسل الحلقات بالترتيب، وسيتم حفظها وترقيمها تلقائياً.\n"
+            "عند الانتهاء أرسل /done_episodes"
+        )
+        return
+
+    # =========================
+    # MOVIE: ORIGINAL REVIEW FLOW
+    # =========================
+    await state.update_data(aliases=aliases)
+
+    lang="ar"
+
+    kb=InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text=tr(lang,"confirm"),callback_data="addconfirm"),
+            InlineKeyboardButton(text=tr(lang,"cancel"),callback_data="addcancel")
+        ]
+    ])
+
+    await state.set_state(AddFlow.review)
+
+    await message.answer(
+        "راجع بيانات الفيلم قبل الحفظ:\n"
+        f"الاسم: {html.escape(data['title'])}\n"
+        f"النوع: فيلم\n"
+        f"التصنيف: {html.escape(category_name(data['category'], lang))}\n"
+        f"رقم الجزء: {int(data.get('number', 1))}\n"
+        f"الأسماء البديلة: {html.escape(', '.join(aliases) or '-')}",
+        reply_markup=kb
+    )
+
+
+@router.callback_query(F.data == "addconfirm")
+async def add_confirm(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Admin only", show_alert=True)
+        return
+
+    data = await state.get_data()
+    required_fields = ("title", "category", "number", "file_id", "file_type")
+    if any(data.get(field) in (None, "") for field in required_fields):
+        await call.answer("بيانات الإضافة غير مكتملة.", show_alert=True)
+        return
+
+    title = data["title"]
+    category = data["category"]
+    number = int(data["number"])
+
+    with STORE_LOCK:
+        existing = next(
+            (
+                (item_id, item)
+                for item_id, item in MOVIES.items()
+                if normalize(item.get("title", "")) == normalize(title)
+            ),
+            None,
+        )
+
+        if existing:
+            item_id, item = existing
+            item["category"] = category
+            if data.get("poster"):
+                item["poster"] = data["poster"]
+            if data.get("story"):
+                item["story"] = data["story"]
+            current_aliases = item.get("aliases", [])
+            if not isinstance(current_aliases, list):
+                current_aliases = []
+            seen = {normalize(value) for value in current_aliases}
+            for value in data.get("aliases", []):
+                if normalize(value) not in seen:
+                    seen.add(normalize(value))
+                    current_aliases.append(value)
+            item["aliases"] = current_aliases
+        else:
+            item_id = uuid.uuid4().hex[:12]
+            item = {
+                "id": item_id,
+                "title": title,
+                "category": category,
+                "poster": data.get("poster"),
+                "story": data.get("story", ""),
+                "aliases": data.get("aliases", []),
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "parts": {},
+            }
+            MOVIES[item_id] = item
+
+        parts = get_movie_parts(item)
+        part_key = str(number)
+        if part_key in parts:
+            await call.answer(tr("ar", "duplicate"), show_alert=True)
+            return
+
+        parts[part_key] = {
+            "number": number,
+            "file_id": data["file_id"],
+            "file_type": data["file_type"],
+            "meta": data.get("file_meta", {}),
+        }
+        item["parts"] = parts
+        save("movies")
+
+    await state.clear()
+    await call.message.answer(tr("ar", "saved"))
+    await call.answer()
+
+
+@router.callback_query(F.data=="addcancel")
+async def add_cancel(call: CallbackQuery,state: FSMContext):
+    if call.from_user.id==ADMIN_ID:
+        await state.clear()
+        await call.message.answer(tr("ar","cancelled"))
+
+    await call.answer()
+
+
+# =========================
+# BULK EPISODE INGESTION
+# =========================
+
+@router.message(Command("episode"))
+async def episode_command(message: Message):
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        await message.answer(tr("ar", "admin_only"))
+        return
+
+    raw = (message.text or "").split(maxsplit=1)
+    if len(raw) < 2:
+        await message.answer(
+            "طريقة الاستخدام:\n"
+            "/episode اسم المسلسل رقم الموسم\n"
+            "مثال: /episode Breaking Bad 2"
+        )
+        return
+
+    args = raw[1].strip().rsplit(maxsplit=1)
+    if len(args) != 2:
+        await message.answer("اكتب اسم المسلسل ثم رقم الموسم.")
+        return
+
+    title = args[0].replace("_", " ").strip()
+    try:
+        season_number = int(args[1])
+        if season_number <= 0:
+            raise ValueError
+    except ValueError:
+        await message.answer(tr("ar", "bad_number"))
+        return
+
+    found = next(
+        (
+            (item_id, item)
+            for item_id, item in SERIES.items()
+            if normalize(item.get("title", "")) == normalize(title)
+        ),
+        None
+    )
+    if not found:
+        await message.answer(tr("ar", "not_found"))
+        return
+
+    item_id, item = found
+    with STORE_LOCK:
+        seasons = get_series_seasons(item)
+        season_key = str(season_number)
+        season = seasons.get(season_key)
+        if not season:
+            season = {"number": season_number, "episodes": {}}
+            seasons[season_key] = season
+        else:
+            season["number"] = season_number
+            season["episodes"] = get_season_episodes(season)
+        item["seasons"] = seasons
+        save("series")
+
+    STATE.setdefault("episode_targets", {})[str(ADMIN_ID)] = {
+        "series_id": item_id,
+        "season": season_number
+    }
+    save("state")
+    await message.answer(
+        f"بدأت إضافة حلقات مسلسل: {html.escape(item.get('title', ''))}\n"
+        f"الموسم: {season_number}\n"
+        "أرسل الحلقات بالترتيب، ثم أرسل /done_episodes."
+    )
+
+
+@router.message(Command("done_episodes"))
+async def done_episodes(message: Message):
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        await message.answer(tr("ar", "admin_only"))
+        return
+    STATE.get("episode_targets",{}).pop(str(ADMIN_ID),None)
+    save("state")
+    await message.answer("تم إنهاء إضافة الحلقات.")
+
+
+@router.message(F.video | F.document)
+async def receive_episode_or_unmatched_video(message: Message):
+    if not message.from_user or message.from_user.id!=ADMIN_ID:
+        return
+
+    target=STATE.get("episode_targets",{}).get(str(ADMIN_ID))
+
+    if not target:
+        return
+
+    file_id,file_type,meta=get_video_id(message)
+
+    if not file_id:
+        await message.answer("الملف ليس فيديو.")
+        return
+
+    item=SERIES.get(target["series_id"])
+
+    if not item:
+        return
+
+    # Videos must be forwarded from the configured private storage channel.
+    origin = message.forward_origin
+    if STORAGE_CHANNEL_ID is not None:
+        if not origin or not getattr(origin, "chat", None) or origin.chat.id != int(STORAGE_CHANNEL_ID):
+            await message.answer(tr("ar", "storage_origin"))
+            return
+
+    seasons = get_series_seasons(item)
+    season_key = str(int(target["season"]))
+    season = seasons.get(season_key)
+
+    if not season:
+        await message.answer("لم يتم العثور على الموسم.")
+        return
+
+    episodes = get_season_episodes(season)
+    epnum = max(
+        (int(number) for number in episodes if str(number).isdigit()),
+        default=0
+    ) + 1
+
+    episodes[str(epnum)] = {
+        "number": epnum,
+        "file_id": file_id,
+        "file_type": file_type,
+        "meta": meta
+    }
+    season["episodes"] = episodes
+    season["number"] = int(target["season"])
+    seasons[season_key] = season
+    item["seasons"] = seasons
+
+    save("series")
+
+    await message.answer(f"تمت إضافة الحلقة {epnum}.")
+
+
 
 
 class EditFlow(StatesGroup):
@@ -1723,7 +1922,6 @@ async def gate_callback(call: CallbackQuery):
     return True
 
 
-@router.callback_query(F.data == "verify_join")
 async def verify_join_callback(call: CallbackQuery):
     user_id = call.from_user.id
     lang = get_user_language(user_id)
@@ -1962,55 +2160,27 @@ async def send_stored_file(
 # ==========================================================
 
 async def show_home(message: Message, lang: str):
+    # All user browsing happens inside the Mini App.
     keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=(
-                        "🎬 افتح تطبيق Legend HD"
-                        if lang == "ar"
-                        else "🎬 Open Legend HD"
-                    ),
-                    web_app=WebAppInfo(url=MINI_APP_URL)
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=tr(lang, "movies"),
-                    callback_data="browse:movie"
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text=(
+                    "🎬 افتح تطبيق Legend HD"
+                    if lang == "ar"
+                    else "🎬 Open Legend HD"
                 ),
-                InlineKeyboardButton(
-                    text=tr(lang, "series"),
-                    callback_data="browse:series"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=tr(lang, "categories"),
-                    callback_data="categories"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=tr(lang, "search"),
-                    callback_data="search"
-                ),
-                InlineKeyboardButton(
-                    text=tr(lang, "language"),
-                    callback_data="change_language"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=tr(lang, "about"),
-                    callback_data="about"
-                )
-            ]
-        ]
+                web_app=WebAppInfo(url=MINI_APP_URL)
+            )
+        ]]
     )
-
     await message.answer(
-        tr(lang, "welcome"),
+        (
+            "مرحباً بك في Legend HD 🎬\n"
+            "تصفح وابحث عن الأفلام والمسلسلات من خلال التطبيق."
+            if lang == "ar"
+            else "Welcome to Legend HD 🎬\n"
+                 "Browse and search movies and series in the Mini App."
+        ),
         reply_markup=keyboard
     )
 
@@ -2030,19 +2200,11 @@ async def start_command(message: Message, state: FSMContext):
         )
         return
 
-    if not record.get("language_selected"):
-        await message.answer(
-            "Select language:",
-            reply_markup=lang_keyboard()
-        )
-        return
-
+    # Language selection is handled inside the Mini App.
     lang = get_user_language(message.from_user.id)
-
     await show_home(message, lang)
 
 
-@router.callback_query(F.data.startswith("lang:"))
 async def language_callback(call: CallbackQuery):
     lang = call.data.split(":", 1)[1]
 
@@ -2071,7 +2233,6 @@ async def language_callback(call: CallbackQuery):
     await show_home(call.message, lang)
 
 
-@router.callback_query(F.data == "change_language")
 async def change_language_callback(call: CallbackQuery):
     await call.answer()
 
@@ -2091,7 +2252,6 @@ async def change_language_callback(call: CallbackQuery):
 # 19) MAIN MENU CALLBACKS
 # ==========================================================
 
-@router.callback_query(F.data == "home")
 async def home_callback(call: CallbackQuery):
     await call.answer()
 
@@ -2105,7 +2265,6 @@ async def home_callback(call: CallbackQuery):
     await show_home(call.message, lang)
 
 
-@router.callback_query(F.data == "about")
 async def about_callback(call: CallbackQuery):
     await call.answer()
 
@@ -2128,7 +2287,6 @@ async def about_callback(call: CallbackQuery):
     )
 
 
-@router.callback_query(F.data == "search")
 async def search_callback(call: CallbackQuery):
     await call.answer()
 
@@ -2194,7 +2352,6 @@ async def show_content_page(
     )
 
 
-@router.callback_query(F.data.startswith("browse:"))
 async def browse_callback(call: CallbackQuery):
     await call.answer()
 
@@ -2218,7 +2375,6 @@ async def browse_callback(call: CallbackQuery):
     )
 
 
-@router.callback_query(F.data == "categories")
 async def categories_callback(call: CallbackQuery):
     await call.answer()
 
@@ -2258,7 +2414,6 @@ async def categories_callback(call: CallbackQuery):
     )
 
 
-@router.callback_query(F.data.startswith("browsecat:"))
 async def browse_category_callback(call: CallbackQuery):
     await call.answer()
 
@@ -2297,7 +2452,6 @@ async def browse_category_callback(call: CallbackQuery):
     )
 
 
-@router.callback_query(F.data.startswith("catlist:"))
 async def category_list_callback(call: CallbackQuery):
     await call.answer()
 
@@ -2320,7 +2474,6 @@ async def category_list_callback(call: CallbackQuery):
     )
 
 
-@router.callback_query(F.data.startswith("page:"))
 async def page_callback(call: CallbackQuery):
     await call.answer()
 
@@ -2423,7 +2576,6 @@ def series_seasons_keyboard(series, item_id, lang):
     )
 
 
-@router.callback_query(F.data.startswith("view:"))
 async def view_content_callback(call: CallbackQuery):
     await call.answer()
 
@@ -2482,7 +2634,6 @@ async def view_content_callback(call: CallbackQuery):
     )
 
 
-@router.callback_query(F.data.startswith("season:"))
 async def season_callback(call: CallbackQuery):
     if not await gate_callback(call):
         return
@@ -2848,7 +2999,6 @@ async def send_season(
 # MOVIE PART DELIVERY CALLBACK
 # ----------------------------------------------------------
 
-@router.callback_query(F.data.startswith("deliver:movie:"))
 async def deliver_movie_callback(call: CallbackQuery):
 
     if not await gate_callback(call):
@@ -2888,7 +3038,6 @@ async def deliver_movie_callback(call: CallbackQuery):
 # SERIES EPISODE DELIVERY CALLBACK
 # ----------------------------------------------------------
 
-@router.callback_query(F.data.startswith("deliver:series:"))
 async def deliver_episode_callback(call: CallbackQuery):
 
     if not await gate_callback(call):
@@ -2935,7 +3084,6 @@ async def deliver_episode_callback(call: CallbackQuery):
 # FULL SEASON DELIVERY CALLBACK
 # ----------------------------------------------------------
 
-@router.callback_query(F.data.startswith("season_all:"))
 async def deliver_full_season_callback(call: CallbackQuery):
 
     if not await gate_callback(call):
@@ -2969,902 +3117,6 @@ async def deliver_full_season_callback(call: CallbackQuery):
     )
 
     keep_task(task)
-# ==========================================================
-# 23) ADMIN ADD FLOW
-# ==========================================================
-
-
-def admin_kind_keyboard():
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=tr("ar", "movie"),
-                    callback_data="addkind:movie"
-                ),
-                InlineKeyboardButton(
-                    text=tr("ar", "series_type"),
-                    callback_data="addkind:series"
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text=tr("ar", "cancel"),
-                    callback_data="addcancel"
-                )
-            ],
-        ]
-    )
-
-
-def admin_add_review(data):
-    kind = data.get("kind", "")
-    title = html.escape(str(data.get("title", "")))
-    category = html.escape(
-        category_name(data.get("category", ""), "ar")
-    )
-
-    if kind == "movie":
-        kind_text = "فيلم"
-        number_text = f"رقم الجزء: {data.get('number', 1)}"
-    else:
-        kind_text = "مسلسل"
-        number_text = (
-            f"الموسم: {data.get('season', 1)}\n"
-            f"رقم الحلقة: {data.get('number', 1)}"
-        )
-
-    aliases = html.escape(
-        ", ".join(data.get("aliases", [])) or "-"
-    )
-
-    quality = html.escape(
-        str(data.get("quality", "غير محدد"))
-    )
-
-    language = html.escape(
-        str(data.get("language", "multi"))
-    )
-
-    return (
-        "<b>مراجعة المحتوى قبل الحفظ</b>\n\n"
-        f"الاسم: {title}\n"
-        f"النوع: {kind_text}\n"
-        f"التصنيف: {category}\n"
-        f"{number_text}\n"
-        f"الجودة: {quality}\n"
-        f"لغة المحتوى: {language}\n"
-        f"الأسماء البديلة: {aliases}\n\n"
-        "هل تريد تأكيد الإضافة؟"
-    )
-
-
-@router.message(Command("add"))
-@admin_only
-async def add_command(
-    message: Message,
-    state: FSMContext
-):
-    await state.clear()
-    await state.set_state(AddFlow.kind)
-
-    await message.answer(
-        tr("ar", "add_type"),
-        reply_markup=admin_kind_keyboard()
-    )
-
-
-@router.callback_query(F.data.startswith("addkind:"))
-async def add_kind(
-    call: CallbackQuery,
-    state: FSMContext
-):
-    if not is_admin(call.from_user.id):
-        await call.answer(
-            "Admin only",
-            show_alert=True
-        )
-        return
-
-    kind = call.data.split(":", 1)[1]
-
-    if kind not in ("movie", "series"):
-        await call.answer()
-        return
-
-    await state.clear()
-
-    await state.update_data(
-        kind=kind,
-        aliases=[],
-        poster=None,
-        story="",
-        file_id=None,
-        file_type="video",
-        file_meta={},
-    )
-
-    await state.set_state(AddFlow.title)
-
-    await call.message.answer(
-        tr("ar", "title")
-    )
-
-    await call.answer()
-
-
-@router.message(AddFlow.title)
-async def add_title(
-    message: Message,
-    state: FSMContext
-):
-    if not message.from_user or not is_admin(message.from_user.id):
-        return
-
-    title = (message.text or "").strip()
-
-    if not title or len(title) > MAX_TITLE_LENGTH:
-        await message.answer(
-            "اسم المحتوى غير صالح أو أطول من الحد المسموح."
-        )
-        return
-
-    await state.update_data(title=title)
-    await state.set_state(AddFlow.category)
-
-    await message.answer(
-        tr("ar", "category"),
-        reply_markup=categories_keyboard("ar", "addcat")
-    )
-
-
-@router.callback_query(F.data.startswith("addcat:"))
-async def add_category_choice(
-    call: CallbackQuery,
-    state: FSMContext
-):
-    if not is_admin(call.from_user.id):
-        await call.answer(
-            "Admin only",
-            show_alert=True
-        )
-        return
-
-    category_id = call.data.split(":", 1)[1]
-
-    if not any(
-        category.get("id") == category_id
-        for category in CATEGORIES
-    ):
-        await call.answer(
-            "Invalid category",
-            show_alert=True
-        )
-        return
-
-    data = await state.get_data()
-
-    if not data.get("kind"):
-        await call.answer(
-            "انتهت جلسة الإضافة. استخدم /add مجدداً.",
-            show_alert=True
-        )
-        return
-
-    await state.update_data(category=category_id)
-
-    if data["kind"] == "series":
-        await state.set_state(AddFlow.season)
-
-        await call.message.answer(
-            "أرسل رقم الموسم الذي تريد إضافة الحلقة إليه."
-        )
-
-    else:
-        await state.set_state(AddFlow.number)
-
-        await call.message.answer(
-            tr("ar", "part")
-        )
-
-    await call.answer()
-
-
-@router.message(AddFlow.season)
-async def add_season_number(
-    message: Message,
-    state: FSMContext
-):
-    if not message.from_user or not is_admin(message.from_user.id):
-        return
-
-    try:
-        season_number = int((message.text or "").strip())
-
-        if season_number <= 0:
-            raise ValueError
-
-    except ValueError:
-        await message.answer(
-            tr("ar", "bad_number")
-        )
-        return
-
-    await state.update_data(
-        season=season_number
-    )
-
-    await state.set_state(AddFlow.number)
-
-    await message.answer(
-        "أرسل رقم الحلقة."
-    )
-
-
-@router.message(AddFlow.number)
-async def add_content_number(
-    message: Message,
-    state: FSMContext
-):
-    if not message.from_user or not is_admin(message.from_user.id):
-        return
-
-    try:
-        number = int((message.text or "").strip())
-
-        if number <= 0:
-            raise ValueError
-
-    except ValueError:
-        await message.answer(
-            tr("ar", "bad_number")
-        )
-        return
-
-    await state.update_data(number=number)
-
-    await state.set_state(AddFlow.quality)
-
-    await message.answer(
-        "أرسل جودة الفيديو، مثلاً: 480p أو 720p أو 1080p."
-    )
-
-
-@router.message(AddFlow.quality)
-async def add_content_quality(
-    message: Message,
-    state: FSMContext
-):
-    if not message.from_user or not is_admin(message.from_user.id):
-        return
-
-    quality = (message.text or "").strip()
-
-    if not quality or len(quality) > 30:
-        await message.answer(
-            "أرسل اسم جودة صحيحاً، مثل 720p أو 1080p."
-        )
-        return
-
-    await state.update_data(
-        quality=quality
-    )
-
-    await state.set_state(AddFlow.language)
-
-    await message.answer(
-        "أرسل لغة المحتوى:\n"
-        "ar = عربي\n"
-        "en = English\n"
-        "multi = متعدد اللغات"
-    )
-
-
-@router.message(AddFlow.language)
-async def add_content_language(
-    message: Message,
-    state: FSMContext
-):
-    if not message.from_user or not is_admin(message.from_user.id):
-        return
-
-    language = (message.text or "").strip().lower()
-
-    if language not in ("ar", "en", "multi"):
-        await message.answer(
-            "القيم المقبولة فقط:\n"
-            "ar أو en أو multi"
-        )
-        return
-
-    await state.update_data(
-        language=language
-    )
-
-    await state.set_state(AddFlow.video)
-
-    await message.answer(
-        tr("ar", "video")
-    )
-
-
-@router.message(AddFlow.video)
-async def add_video(
-    message: Message,
-    state: FSMContext
-):
-    if not message.from_user or not is_admin(message.from_user.id):
-        return
-
-    file_id, file_type, meta = get_video_id(message)
-
-    if not file_id:
-        await message.answer(
-            "لم أتعرف على الفيديو.\n"
-            "أرسل فيديو أو ملفاً بصيغة فيديو."
-        )
-        return
-
-    origin = message.forward_origin
-
-    if STORAGE_CHANNEL_ID is not None:
-        if not origin or not getattr(origin, "chat", None):
-            await message.answer(
-                tr("ar", "storage_origin")
-            )
-            return
-
-        if origin.chat.id != int(STORAGE_CHANNEL_ID):
-            await message.answer(
-                tr("ar", "storage_origin")
-            )
-            return
-
-    await state.update_data(
-        file_id=file_id,
-        file_type=file_type,
-        file_meta=meta or {}
-    )
-
-    await state.set_state(AddFlow.poster)
-
-    await message.answer(
-        tr("ar", "poster")
-    )
-
-
-@router.message(AddFlow.poster)
-async def add_poster(
-    message: Message,
-    state: FSMContext
-):
-    if not message.from_user or not is_admin(message.from_user.id):
-        return
-
-    poster = None
-
-    if message.photo:
-        poster = message.photo[-1].file_id
-
-    else:
-        text = (message.text or "").strip().lower()
-
-        if text not in ("تخطي", "skip"):
-            await message.answer(
-                tr("ar", "poster")
-            )
-            return
-
-    await state.update_data(
-        poster=poster
-    )
-
-    await state.set_state(AddFlow.story)
-
-    await message.answer(
-        tr("ar", "story")
-    )
-
-
-@router.message(AddFlow.story)
-async def add_story(
-    message: Message,
-    state: FSMContext
-):
-    if not message.from_user or not is_admin(message.from_user.id):
-        return
-
-    story = (message.text or "").strip()
-
-    if story.lower() in ("تخطي", "skip"):
-        story = ""
-
-    if len(story) > MAX_STORY_LENGTH:
-        await message.answer(
-            "القصة طويلة جداً. اختصرها ثم أرسلها مجدداً."
-        )
-        return
-
-    await state.update_data(
-        story=story
-    )
-
-    await state.set_state(AddFlow.aliases)
-
-    await message.answer(
-        tr("ar", "aliases")
-    )
-
-
-@router.message(AddFlow.aliases)
-async def add_aliases(
-    message: Message,
-    state: FSMContext
-):
-    if not message.from_user or not is_admin(message.from_user.id):
-        return
-
-    raw = (message.text or "").strip()
-
-    aliases = (
-        []
-        if raw.lower() in ("تخطي", "skip")
-        else [
-            value.strip()
-            for value in raw.split("|")
-            if value.strip()
-        ]
-    )
-
-    if len(aliases) > MAX_ALIAS_COUNT:
-        await message.answer(
-            "عدد الأسماء البديلة أكبر من الحد المسموح."
-        )
-        return
-
-    await state.update_data(
-        aliases=aliases
-    )
-
-    data = await state.get_data()
-
-    await state.set_state(AddFlow.review)
-
-    await message.answer(
-        admin_add_review(data),
-        reply_markup=add_confirm_keyboard("ar")
-    )
-
-
-@router.callback_query(F.data == "addconfirm")
-async def add_confirm(
-    call: CallbackQuery,
-    state: FSMContext
-):
-    if not is_admin(call.from_user.id):
-        await call.answer(
-            "Admin only",
-            show_alert=True
-        )
-        return
-
-    data = await state.get_data()
-
-    required_fields = (
-        "kind",
-        "title",
-        "category",
-        "number",
-        "file_id",
-        "file_type",
-    )
-
-    if any(not data.get(field) for field in required_fields):
-        await call.answer(
-            "بيانات الإضافة غير مكتملة.",
-            show_alert=True
-        )
-        return
-
-    kind = data["kind"]
-    title = data["title"]
-
-    collection = (
-        MOVIES if kind == "movie" else SERIES
-    )
-
-    item_id = None
-    item = None
-
-    with STORE_LOCK:
-
-        existing = next(
-            (
-                (key, value)
-                for key, value in collection.items()
-                if normalize(value.get("title", "")) == normalize(title)
-            ),
-            None
-        )
-
-        if existing:
-            item_id, item = existing
-
-        else:
-            item_id = uuid.uuid4().hex[:12]
-
-            item = {
-                "id": item_id,
-                "title": title,
-                "category": data["category"],
-                "poster": data.get("poster"),
-                "story": data.get("story", ""),
-                "aliases": data.get("aliases", []),
-                "created_at": datetime.now(timezone.utc).isoformat(),
-            }
-
-            if kind == "movie":
-                item["parts"] = {}
-            else:
-                item["seasons"] = {}
-
-            collection[item_id] = item
-
-        if kind == "movie":
-
-            parts = get_movie_parts(item)
-
-            number = str(int(data["number"]))
-
-            if number in parts:
-                await call.answer(
-                    tr("ar", "duplicate"),
-                    show_alert=True
-                )
-                return
-
-            parts[number] = {
-                "file_id": data["file_id"],
-                "file_type": data["file_type"],
-                "meta": data.get("file_meta", {}),
-                "quality": data.get("quality", ""),
-                "language": data.get("language", "multi"),
-                "added_at": datetime.now(timezone.utc).isoformat(),
-            }
-
-            item["parts"] = parts
-
-        else:
-
-            seasons = get_series_seasons(item)
-
-            season_number = str(int(data.get("season", 1)))
-
-            season = seasons.get(season_number)
-
-            if not season:
-                season = {
-                    "episodes": {},
-                    "default_quality": data.get("quality", ""),
-                    "default_language": data.get("language", "multi"),
-                }
-
-                seasons[season_number] = season
-
-            episodes = get_season_episodes(season)
-
-            episode_number = str(int(data["number"]))
-
-            if episode_number in episodes:
-                await call.answer(
-                    tr("ar", "duplicate"),
-                    show_alert=True
-                )
-                return
-
-            episodes[episode_number] = {
-                "file_id": data["file_id"],
-                "file_type": data["file_type"],
-                "meta": data.get("file_meta", {}),
-                "quality": data.get("quality", ""),
-                "language": data.get("language", "multi"),
-                "added_at": datetime.now(timezone.utc).isoformat(),
-            }
-
-            season["episodes"] = episodes
-            seasons[season_number] = season
-            item["seasons"] = seasons
-
-        save("movies" if kind == "movie" else "series")
-
-    await state.clear()
-
-    await call.message.answer(
-        tr("ar", "saved")
-    )
-
-    await call.answer()
-
-
-@router.callback_query(F.data == "addcancel")
-async def add_cancel(
-    call: CallbackQuery,
-    state: FSMContext
-):
-    if is_admin(call.from_user.id):
-        await state.clear()
-
-        await call.message.answer(
-            tr("ar", "cancelled")
-        )
-
-    await call.answer()
-# ==========================================================
-# 24) ADD SERIES EPISODES
-# ==========================================================
-
-
-def find_series_by_title(title):
-    query = normalize(title)
-
-    for item_id, item in SERIES.items():
-        if normalize(item.get("title", "")) == query:
-            return item_id, item
-
-    return None, None
-
-
-@router.message(Command("episode"))
-@admin_only
-async def episode_command(message: Message):
-
-    raw = (message.text or "").split(maxsplit=1)
-
-    if len(raw) < 2:
-        await message.answer(
-            "طريقة الاستخدام:\n"
-            "/episode اسم المسلسل رقم الموسم\n\n"
-            "مثال:\n"
-            "/episode Breaking Bad 2"
-        )
-        return
-
-    arguments = raw[1].strip()
-
-    parts = arguments.rsplit(maxsplit=1)
-
-    if len(parts) != 2:
-        await message.answer(
-            "اكتب اسم المسلسل ثم رقم الموسم."
-        )
-        return
-
-    title = parts[0].replace("_", " ")
-
-    try:
-        season_number = int(parts[1])
-
-        if season_number <= 0:
-            raise ValueError
-
-    except ValueError:
-        await message.answer(
-            tr("ar", "bad_number")
-        )
-        return
-
-    item_id, item = find_series_by_title(title)
-
-    if not item:
-        await message.answer(
-            tr("ar", "not_found")
-        )
-        return
-
-    with STORE_LOCK:
-
-        seasons = get_series_seasons(item)
-
-        season_key = str(season_number)
-
-        season = seasons.get(season_key)
-
-        if not season:
-            season = {
-                "episodes": {},
-                "default_quality": "",
-                "default_language": "multi",
-            }
-
-            seasons[season_key] = season
-
-            item["seasons"] = seasons
-
-            save("series")
-
-        episodes = get_season_episodes(season)
-
-        next_episode = max(
-            (
-                int(number)
-                for number in episodes
-                if str(number).isdigit()
-            ),
-            default=0
-        ) + 1
-
-        STATE.setdefault(
-            "episode_targets",
-            {}
-        )[str(ADMIN_ID)] = {
-            "series_id": item_id,
-            "season": season_number,
-            "next_episode": next_episode,
-            "default_quality": season.get(
-                "default_quality",
-                ""
-            ),
-            "default_language": season.get(
-                "default_language",
-                "multi"
-            ),
-        }
-
-        save("state")
-
-    await message.answer(
-        f"بدأت إضافة حلقات مسلسل: {html.escape(item.get('title', ''))}\n"
-        f"الموسم: {season_number}\n"
-        f"الحلقة التالية: {next_episode}\n\n"
-        "أرسل الحلقات بالترتيب.\n"
-        "عند الانتهاء أرسل:\n"
-        "/done_episodes"
-    )
-
-
-@router.message(Command("done_episodes"))
-@admin_only
-async def done_episodes(message: Message):
-
-    targets = STATE.setdefault(
-        "episode_targets",
-        {}
-    )
-
-    target = targets.pop(
-        str(ADMIN_ID),
-        None
-    )
-
-    save("state")
-
-    if not target:
-        await message.answer(
-            "لا توجد عملية إضافة حلقات نشطة."
-        )
-        return
-
-    await message.answer(
-        tr("ar", "done_episodes")
-    )
-
-
-@router.message(F.video | F.document)
-async def receive_episode(message: Message):
-
-    if not message.from_user or not is_admin(message.from_user.id):
-        return
-
-    target = STATE.get(
-        "episode_targets",
-        {}
-    ).get(str(ADMIN_ID))
-
-    if not target:
-        return
-
-    file_id, file_type, meta = get_video_id(message)
-
-    if not file_id:
-        await message.answer(
-            "الملف المرسل ليس فيديو صالحاً."
-        )
-        return
-
-    origin = message.forward_origin
-
-    if STORAGE_CHANNEL_ID is not None:
-        if not origin or not getattr(origin, "chat", None):
-            await message.answer(
-                tr("ar", "storage_origin")
-            )
-            return
-
-        if origin.chat.id != int(STORAGE_CHANNEL_ID):
-            await message.answer(
-                tr("ar", "storage_origin")
-            )
-            return
-
-    item_id = target.get("series_id")
-
-    item = SERIES.get(item_id)
-
-    if not item:
-        await message.answer(
-            tr("ar", "not_found")
-        )
-        return
-
-    season_number = str(target.get("season"))
-
-    with STORE_LOCK:
-
-        seasons = get_series_seasons(item)
-
-        season = seasons.get(season_number)
-
-        if not season:
-            await message.answer(
-                tr("ar", "not_found")
-            )
-            return
-
-        episodes = get_season_episodes(season)
-
-        episode_number = int(
-            target.get("next_episode", 1)
-        )
-
-        episode_key = str(episode_number)
-
-        if episode_key in episodes:
-            episode_number = max(
-                (
-                    int(number)
-                    for number in episodes
-                    if str(number).isdigit()
-                ),
-                default=0
-            ) + 1
-
-            episode_key = str(episode_number)
-
-        episodes[episode_key] = {
-            "file_id": file_id,
-            "file_type": file_type,
-            "meta": meta or {},
-            "quality": target.get(
-                "default_quality",
-                season.get("default_quality", "")
-            ),
-            "language": target.get(
-                "default_language",
-                season.get("default_language", "multi")
-            ),
-            "added_at": datetime.now(timezone.utc).isoformat(),
-        }
-
-        season["episodes"] = episodes
-
-        seasons[season_number] = season
-
-        item["seasons"] = seasons
-
-        target["next_episode"] = episode_number + 1
-
-        STATE["episode_targets"][str(ADMIN_ID)] = target
-
-        save("series")
-        save("state")
-
-    await message.answer(
-        tr(
-            "ar",
-            "episode_added",
-            number=episode_number
-        )
-    )
 # ==========================================================
 # 25) ADMIN PANEL
 # ==========================================================
@@ -6400,180 +5652,43 @@ async def menu_text(
     if not message.from_user:
         return
 
+    # Admin text input belongs to an active admin flow/command.
+    if is_admin(message.from_user.id):
+        return
+
     if await state.get_state():
         return
 
-    if not await gate(message):
+    lang = get_user_language(message.from_user.id)
+    await show_home(message, lang)
+
+
+@router.callback_query()
+async def legacy_user_callback_fallback(call: CallbackQuery):
+    # Old inline browsing buttons are intentionally retired.
+    await call.answer()
+    if is_admin(call.from_user.id):
         return
-
-    user_id = str(message.from_user.id)
-
-    record = user_record(
-        message.from_user.id
-    )
-
-    lang = record.get(
-        "language",
-        DEFAULT_LANGUAGE
-    )
-
-    text = (message.text or "").strip()
-
-    app_button = (
-        "🎬 افتح تطبيق Legend HD"
-        if lang == "ar"
-        else "🎬 Open Legend HD"
-    )
-
-    mapping = {
-        tr(lang, "search"): "search",
-        tr(lang, "movies"): "movie",
-        tr(lang, "series"): "series",
-        tr(lang, "categories"): "categories",
-        tr(lang, "language"): "language",
-        tr(lang, "about"): "about",
-        app_button: "open_app",
-    }
-
-    action = mapping.get(text)
-
-    if action == "open_app":
-        await message.answer(
-            (
-                "اضغط لفتح تطبيق Legend HD:"
-                if lang == "ar"
-                else "Tap to open Legend HD:"
-            ),
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[[
-                    InlineKeyboardButton(
-                        text=(
-                            "🎬 فتح التطبيق"
-                            if lang == "ar"
-                            else "🎬 Open app"
-                        ),
-                        web_app=WebAppInfo(
-                            url=MINI_APP_URL
-                        )
-                    )
-                ]]
+    lang = get_user_language(call.from_user.id)
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="🎬 افتح تطبيق Legend HD" if lang == "ar" else "🎬 Open Legend HD",
+                web_app=WebAppInfo(url=MINI_APP_URL),
             )
-        )
-        return
-
-    if action == "language":
-        await message.answer(
-            tr(lang, "choose_lang"),
-            reply_markup=lang_keyboard()
-        )
-        return
-
-    if action == "about":
-        await message.answer(
-            tr(lang, "about_text")
-        )
-        return
-
-    if action == "search":
-        STATE.setdefault("search_wait", {})[
-            user_id
-        ] = True
-
-        save("state")
-
-        await message.answer(
-            tr(lang, "ask_search")
-        )
-        return
-
-    if action in ("movie", "series"):
-        STATE.setdefault("search_wait", {}).pop(
-            user_id,
-            None
-        )
-
-        save("state")
-
-        keyboard = content_list(
-            action,
-            0,
-            lang
-        )
-
-        await message.answer(
-            tr(
-                lang,
-                "movies" if action == "movie" else "series"
-            ),
-            reply_markup=keyboard
-        )
-        return
-
-    if action == "categories":
-        STATE.setdefault("search_wait", {}).pop(
-            user_id,
-            None
-        )
-
-        save("state")
-
-        if not CATEGORIES:
-            await message.answer(
-                tr(lang, "no_categories")
-            )
-            return
-
-        await message.answer(
-            tr(lang, "categories"),
-            reply_markup=categories_keyboard(lang)
-        )
-        return
-
-    search_wait = STATE.setdefault(
-        "search_wait",
-        {}
+        ]]
+    )
+    await bot.send_message(
+        chat_id=call.from_user.id,
+        text=(
+            "التصفح متاح الآن داخل تطبيق Legend HD فقط."
+            if lang == "ar"
+            else "Browsing is now available only inside the Legend HD Mini App."
+        ),
+        reply_markup=keyboard,
     )
 
-    if user_id in search_wait:
-        search_wait.pop(user_id, None)
-        save("state")
 
-        results = search_content(text)
-
-        if not results:
-            await message.answer(
-                tr(lang, "no_match")
-            )
-            return
-
-        rows = []
-
-        for item in results:
-            rows.append([
-                InlineKeyboardButton(
-                    text=str(item["title"])[:60],
-                    callback_data=(
-                        f"view:{item['kind']}:{item['id']}"
-                    )
-                )
-            ])
-
-        await message.answer(
-            (
-                "🔎 نتائج البحث:"
-                if lang == "ar"
-                else "🔎 Search results:"
-            ),
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=rows
-            )
-        )
-        return
-
-    await message.answer(
-        tr(lang, "welcome"),
-        reply_markup=main_keyboard(lang)
-    )
 # ==========================================================
 # 38) WEBHOOK QUEUE
 # ==========================================================
@@ -6938,19 +6053,12 @@ async function showRewarded(requestId){
     }catch(adError){
 
       if(noFill){
-
-        await api(
-          '/api/miniapp/reward/client-confirm',
-          {
-            method:'POST',
-            body:JSON.stringify({
-              request_id:requestId,
-              result:'unavailable'
-            })
-          }
+        throw new Error(
+          tr(
+            'لا يتوفر إعلان مكافأة الآن. لم يتم فتح المحتوى.',
+            'No rewarded ad is available. Content was not unlocked.'
+          )
         );
-
-        return true;
       }
 
       throw new Error(
@@ -7363,6 +6471,8 @@ def miniapp_item_summary(item_id, item, kind, lang, user_id):
             continue
 
         episodes = get_season_episodes(season)
+        if not episodes:
+            continue
 
         seasons.append({
             "number": number,
@@ -7402,10 +6512,21 @@ def miniapp_bootstrap():
         return jsonify(access), 403
     record = user_record(user_id)
     lang = record.get("language", DEFAULT_LANGUAGE)
-    categories = [
-        {"id": c.get("id", ""), "name": c.get("name", {}).get(lang) or c.get("name", {}).get("ar") or c.get("id", "")}
-        for c in CATEGORIES
-    ]
+    categories = []
+    for category in CATEGORIES:
+        names = category.get("name", {})
+        if isinstance(names, dict):
+            category_label = (
+                names.get(lang)
+                or names.get("ar")
+                or category.get("id", "")
+            )
+        else:
+            category_label = str(names or category.get("id", ""))
+        categories.append({
+            "id": category.get("id", ""),
+            "name": category_label,
+        })
     return jsonify({
         "ok": True,
         "language": lang,
@@ -7559,6 +6680,11 @@ def miniapp_deliver():
 
         try:
             if int(unit_number) == number:
+                if kind == "series":
+                    if not get_season_episodes(unit):
+                        continue
+                elif not get_video_file_id(unit):
+                    continue
                 valid_number = True
                 break
         except (TypeError, ValueError):
@@ -7628,7 +6754,8 @@ def miniapp_deliver():
             connection.commit()
             connection.close()
 
-    # First free request, then Rewarded is required
+    # Only movie part 1 or series season 1 can use the single lifetime free access.
+    # Any other part/season requires a server-confirmed AdsGram Reward.
     elif ads_enabled:
 
         with DB_LOCK:
@@ -7653,7 +6780,7 @@ def miniapp_deliver():
                 (user_id,)
             ).fetchone()
 
-            if not access_row["free_used"]:
+            if not access_row["free_used"] and number == 1:
 
                 connection.execute(
                     """
@@ -7669,14 +6796,14 @@ def miniapp_deliver():
 
             else:
 
-                if not ADSGRAM_REWARDED_BLOCK_ID:
+                if not ADSGRAM_REWARDED_BLOCK_ID or not ADSGRAM_REWARD_WEBHOOK_SECRET:
 
                     connection.rollback()
                     connection.close()
 
                     return jsonify({
                         "error": "rewarded_not_configured",
-                        "message": "إعلانات المكافأة غير مهيأة. يرجى إبلاغ الإدارة."
+                        "message": "إعلانات المكافأة أو رابط تأكيدها من خادم AdsGram غير مهيأ."
                     }), 503
 
                 connection.execute(
@@ -7886,88 +7013,14 @@ def adsgram_reward_callback():
 
 @app.post("/api/miniapp/reward/client-confirm")
 def miniapp_reward_client_confirm():
-
-    tg_user = miniapp_authenticated_user()
-
-    if not tg_user:
-        return jsonify({
-            "error": "invalid_telegram_init_data"
-        }), 401
-
-    user_id = int(tg_user["id"])
-
-    data = request.get_json(silent=True) or {}
-
-    request_id = str(data.get("request_id", "")).strip()
-    result = str(data.get("result", "")).strip()
-
-    if not request_id:
-        return jsonify({
-            "error": "missing_request_id"
-        }), 400
-
-    if result not in ("completed", "unavailable"):
-        return jsonify({
-            "error": "invalid_reward_result"
-        }), 400
-
-    if result == "completed":
-        return jsonify({
-            "error": "server_confirmation_required"
-        }), 403
-        return jsonify({
-            "error": "server_confirmation_required"
-        }), 403
-
-    now = time.time()
-
-    with DB_LOCK:
-
-        connection = db_connect()
-        connection.execute("BEGIN IMMEDIATE")
-
-        row = connection.execute(
-            """
-            SELECT status, expires_at
-            FROM miniapp_reward_requests
-            WHERE request_id=? AND user_id=?
-            """,
-            (request_id, user_id)
-        ).fetchone()
-
-        if (
-            not row
-            or row["status"] != "pending"
-            or row["expires_at"] < now
-        ):
-
-            connection.rollback()
-            connection.close()
-
-            return jsonify({
-                "error": "reward_request_invalid",
-                "message": "طلب الإعلان غير صالح أو انتهت صلاحيته."
-            }), 403
-
-        connection.execute(
-            """
-            UPDATE miniapp_reward_requests
-            SET status='eligible', verified_at=?
-            WHERE request_id=?
-            AND user_id=?
-            AND status='pending'
-            """,
-            (now, request_id, user_id)
-        )
-
-        connection.commit()
-        connection.close()
-
+    # Client-side callbacks are never proof of a completed rewarded ad.
+    # Only the authenticated AdsGram server callback may mark a request eligible.
     return jsonify({
-        "ok": True,
-        "status": "eligible",
-        "result": result
-    })
+        "error": "server_confirmation_required",
+        "message": "لا يمكن تأكيد المكافأة من التطبيق مباشرة."
+    }), 403
+
+
 @app.get("/api/miniapp/reward/status")
 def miniapp_reward_status():
 
@@ -8119,6 +7172,27 @@ def initialize_webhook():
         except TelegramAPIError:
             log.exception("Could not configure Telegram Mini App menu button.")
 
+        # Membership checks require the bot to be an administrator in both channels.
+        try:
+            bot_user = await bot.get_me()
+            for channel in SUBSCRIPTION_CHANNELS:
+                bot_member = await bot.get_chat_member(
+                    channel["chat_id"],
+                    bot_user.id,
+                )
+                if bot_member.status not in (
+                    ChatMemberStatus.ADMINISTRATOR,
+                    ChatMemberStatus.CREATOR,
+                ):
+                    log.error(
+                        "The bot must be an administrator in subscription channel %s.",
+                        channel["chat_id"],
+                    )
+        except TelegramAPIError:
+            log.exception(
+                "Could not verify bot administrator permissions in subscription channels."
+            )
+
     try:
         run_bot_coroutine(setup(), timeout=40)
         log.info("Telegram webhook configured.")
@@ -8161,6 +7235,4 @@ if __name__ == "__main__":
         host="0.0.0.0",
         port=PORT
     )
-
-
 

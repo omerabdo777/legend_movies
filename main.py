@@ -6594,13 +6594,7 @@ async function showRewarded(requestId){
       );
     }
 
-
-
-      return true;
-    }
-
     for(let attempt=0;attempt<30;attempt++){
-
       const status=await api(
         '/api/miniapp/reward/status?request_id='+
         encodeURIComponent(requestId)
